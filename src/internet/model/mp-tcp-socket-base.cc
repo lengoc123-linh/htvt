@@ -20,7 +20,7 @@
 
 #define NS_LOG_APPEND_CONTEXT \
   if (m_node) { std::clog << Simulator::Now ().GetSeconds () << " [node " << m_node->GetId () << "] "; }
-
+#include <fstream>
 #include <algorithm>
 #include <stdlib.h>
 #include <iostream>
@@ -46,6 +46,52 @@ NS_LOG_COMPONENT_DEFINE("MpTcpSocketBase");
 using namespace std;
 namespace ns3
 {
+  static void
+LogCwndEvent(std::string event,
+             uint8_t sFlowIdx,
+             Ptr<MpTcpSubFlow> sFlow,
+             double oldCwnd,
+             double newCwnd,
+             uint32_t totalCwnd,
+             uint32_t bytesInFlight,
+             double alphaValue)
+{
+  static std::ofstream cwndEventFile("lia_cwnd_events.csv", std::ios::out);
+  static bool headerWritten = false;
+
+  if (!headerWritten)
+  {
+    cwndEventFile << "time,subflow,event,"
+                  << "oldCwndBytes,newCwndBytes,"
+                  << "oldCwndPackets,newCwndPackets,"
+                  << "ssthreshBytes,ssthreshPackets,"
+                  << "bytesInFlightBytes,bytesInFlightPackets,"
+                  << "totalCwndBytes,totalCwndPackets,"
+                  << "alpha,rtt\n";
+    headerWritten = true;
+  }
+
+  double mss = sFlow->MSS;
+  Time time = sFlow->rtt->GetCurrentEstimate();
+  double rtt = time.GetSeconds();
+
+  cwndEventFile << Simulator::Now().GetSeconds() << ","
+                << static_cast<uint32_t>(sFlowIdx) << ","
+                << event << ","
+                << oldCwnd << ","
+                << newCwnd << ","
+                << oldCwnd / mss << ","
+                << newCwnd / mss << ","
+                << sFlow->ssthresh << ","
+                << sFlow->ssthresh / mss << ","
+                << bytesInFlight << ","
+                << bytesInFlight / mss << ","
+                << totalCwnd << ","
+                << totalCwnd / mss << ","
+                << alphaValue << ","
+                << rtt
+                << std::endl;
+}
 NS_OBJECT_ENSURE_REGISTERED(MpTcpSocketBase);
 
 TypeId
@@ -1849,6 +1895,10 @@ MpTcpSocketBase::ReduceCWND(uint8_t sFlowIdx, DSNMapping* ptrDSN)
   Ptr<MpTcpSubFlow> sFlow = subflows[sFlowIdx];
   uint32_t mss = sFlow->MSS;
   int d = 0;
+
+  double oldCwnd = sFlow->cwnd.Get();
+  uint32_t bif = BytesInFlight(sFlowIdx);
+
   calculateTotalCWND();
 
   switch (AlgoCC)
@@ -1859,17 +1909,18 @@ MpTcpSocketBase::ReduceCWND(uint8_t sFlowIdx, DSNMapping* ptrDSN)
   case COUPLED_INC:
   case COUPLED_EPSILON:
   case UNCOUPLED:
-    sFlow->ssthresh = std::max(2 * mss, BytesInFlight(sFlowIdx) / 2);
+    sFlow->ssthresh = std::max(2 * mss, bif / 2);
     sFlow->cwnd = sFlow->ssthresh + 3 * mss;
-    break;
 
-  case COUPLED_SCALABLE_TCP:
-      d = (int) sFlow->cwnd.Get() - (compute_total_window() >> 3);
-      if (d < 0)
-        d = 0;
-      sFlow->ssthresh = max(2 * mss, (uint32_t) d);
-      sFlow->cwnd = sFlow->ssthresh + 3 * mss;
-      break;
+    LogCwndEvent("three_dup_ack_reduce_ssthresh_plus_3mss",
+                 sFlowIdx,
+                 sFlow,
+                 oldCwnd,
+                 sFlow->cwnd.Get(),
+                 totalCwnd,
+                 bif,
+                 alpha);
+    break;
 
   case COUPLED_FULLY:
     d = (int) sFlow->cwnd.Get() - compute_total_window() / B;
@@ -2010,19 +2061,36 @@ MpTcpSocketBase::NewAckNewReno(uint8_t sFlowIdx, const TcpHeader& mptcpHeader, T
       return;
     }
   else if (sFlow->m_inFastRec && ack >= sFlow->m_recover)
-    { // Full ACK (RFC2582 sec.3 bullet #5 paragraph 2, option 1)
-      //NS_LOG_UNCOND(Simulator::Now().GetSeconds() << " [" << m_node->GetId() <<"] (" << (int)sFlowIdx << ") NewAckNewReno -> FullAck");
-      sFlow->cwnd = std::min(sFlow->ssthresh, BytesInFlight(sFlowIdx) + sFlow->MSS);
+  { // Full ACK
+    double oldCwnd = sFlow->cwnd.Get();
+    uint32_t bif = BytesInFlight(sFlowIdx);
 
-      // Exit from Fast recovery
-      sFlow->m_inFastRec = false;
-      FullAcks++;
+    sFlow->cwnd = std::min(sFlow->ssthresh,
+                           BytesInFlight(sFlowIdx) + sFlow->MSS);
+
+    double newCwnd = sFlow->cwnd.Get();
+
+    calculateTotalCWND();
+
+    LogCwndEvent("full_ack_exit_fast_recovery_cwnd_min",
+                 sFlowIdx,
+                 sFlow,
+                 oldCwnd,
+                 newCwnd,
+                 totalCwnd,
+                 bif,
+                 alpha);
+
+    // Exit from Fast recovery
+    sFlow->m_inFastRec = false;
+    FullAcks++;
+
 #ifdef PLOT
-      FullAck.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->cwnd.Get()));
-      sFlow->ssthreshtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->ssthresh));
-      sFlow->_FR_FA.push_back(make_pair(Simulator::Now().GetSeconds(), TimeScale));
+    FullAck.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->cwnd.Get()));
+    sFlow->ssthreshtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->ssthresh));
+    sFlow->_FR_FA.push_back(make_pair(Simulator::Now().GetSeconds(), TimeScale));
 #endif
-    }
+  }
 
   if (!(sFlow->mapDSN.size() == 0 && sendingBuffer.Empty() && sFlow->state == FIN_WAIT_1))
     // MPTCP various congestion control algorithms...
@@ -2691,19 +2759,38 @@ MpTcpSocketBase::DupAck(uint8_t sFlowIdx, DSNMapping* ptrDSN)
       FastReTxs++;
     }
   else if (sFlow->m_inFastRec)
-    { // Fast Recovery
-// Increase cwnd for every additional DupACK (RFC2582, sec.3 bullet #3)
-      sFlow->cwnd += segmentSize;
+  { // Fast Recovery
+    double oldCwnd = sFlow->cwnd.Get();
+    uint32_t bif = BytesInFlight(sFlowIdx);
+
+    // Increase cwnd for every additional DupACK
+    sFlow->cwnd += segmentSize;
+
+    double newCwnd = sFlow->cwnd.Get();
+
+    calculateTotalCWND();
+
+    LogCwndEvent("dup_ack_fast_recovery_cwnd_plus_mss",
+                 sFlowIdx,
+                 sFlow,
+                 oldCwnd,
+                 newCwnd,
+                 totalCwnd,
+                 bif,
+                 alpha);
 
 #ifdef PLOT
-      DupAcks.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->cwnd));
-      sFlow->ssthreshtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->ssthresh));
+    DupAcks.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->cwnd));
+    sFlow->ssthreshtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->ssthresh));
 #endif
-      NS_LOG_WARN ("DupAck-> FastRecovery. Increase cwnd by one MSS, from " << sFlow->cwnd.Get() <<" -> " << sFlow->cwnd << " AvailableWindow: " << AvailableWindow(sFlowIdx));
-      FastRecoveries++;
-      // Send more data into pipe if possible to get ACK clock going
-      SendPendingData(sFlow->routeId); // dupack()
-    }
+
+    NS_LOG_WARN ("DupAck-> FastRecovery. Increase cwnd by one MSS, from "
+                 << oldCwnd << " -> " << newCwnd
+                 << " AvailableWindow: " << AvailableWindow(sFlowIdx));
+
+    FastRecoveries++;
+    SendPendingData(sFlow->routeId); // dupack()
+  }
   else
     {
       NS_LOG_WARN("Limited transmit is not enabled... DupAcks: " << ptrDSN->dupAckCount);
@@ -3770,16 +3857,32 @@ MpTcpSocketBase::OpenCWND(uint8_t sFlowIdx, uint32_t ackedBytes)
 
   calculateTotalCWND();
   if (cwnd < ssthresh)
-    {
-      sFlow->cwnd += sFlow->MSS;
+{
+  double oldCwnd = sFlow->cwnd.Get();
+  uint32_t bif = BytesInFlight(sFlowIdx);
+
+  sFlow->cwnd += sFlow->MSS;
+
+  double newCwnd = sFlow->cwnd.Get();
+
+  LogCwndEvent("slow_start_cwnd_plus_mss",
+               sFlowIdx,
+               sFlow,
+               oldCwnd,
+               newCwnd,
+               totalCwnd,
+               bif,
+               alpha);
+
 #ifdef PLOT
-      sFlow->ssthreshtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->ssthresh));
-      sFlow->CWNDtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->cwnd));
-      totalCWNDtrack.push_back(make_pair(Simulator::Now().GetSeconds(), totalCwnd));
-      sFlow->_ss.push_back(make_pair(Simulator::Now().GetSeconds(), TimeScale));
+  sFlow->ssthreshtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->ssthresh));
+  sFlow->CWNDtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->cwnd));
+  totalCWNDtrack.push_back(make_pair(Simulator::Now().GetSeconds(), totalCwnd));
+  sFlow->_ss.push_back(make_pair(Simulator::Now().GetSeconds(), TimeScale));
 #endif
-      NS_LOG_WARN ("Congestion Control (Slow Start) increment by one segmentSize");
-    }
+
+  NS_LOG_WARN ("Congestion Control (Slow Start) increment by one segmentSize");
+}
   else
     {
       switch (AlgoCC)
@@ -3797,17 +3900,59 @@ MpTcpSocketBase::OpenCWND(uint8_t sFlowIdx, uint32_t ackedBytes)
         NS_LOG_ERROR ("Congestion Control (RTT_Compensator): alpha "<<alpha<<" ackedBytes (" << ackedBytes << ") totalCwnd ("<< totalCwnd / sFlow->MSS<<" packets) -> increment is "<<adder << " cwnd: " << sFlow->cwnd);
         break;
       case Linked_Increases:
-        calculateAlpha();
-        adder = alpha * sFlow->MSS * sFlow->MSS / totalCwnd;
-        adder = std::max(1.0, adder);
-        sFlow->cwnd += static_cast<double>(adder);
+{
+  double oldCwnd = sFlow->cwnd.Get();
+
+  calculateAlpha();
+
+  adder = alpha * sFlow->MSS * sFlow->MSS / totalCwnd;
+  adder = std::max(1.0, adder);
+
+  sFlow->cwnd += static_cast<double>(adder);
+
+  double newCwnd = sFlow->cwnd.Get();
+
+  Time time = sFlow->rtt->GetCurrentEstimate();
+  double rtt = time.GetSeconds();
+
+  static std::ofstream cwndFile("lia_cwnd.csv", std::ios::out);
+  static bool headerWritten = false;
+
+  if (!headerWritten)
+  {
+    cwndFile << "time,subflow,oldCwndBytes,newCwndBytes,oldCwndPackets,newCwndPackets,alpha,totalCwndBytes,rtt\n";
+    headerWritten = true;
+  }
+
+  cwndFile << Simulator::Now().GetSeconds() << ","
+           << static_cast<uint32_t>(sFlowIdx) << ","
+           << oldCwnd << ","
+           << newCwnd << ","
+           << oldCwnd / sFlow->MSS << ","
+           << newCwnd / sFlow->MSS << ","
+           << alpha << ","
+           << totalCwnd << ","
+           << rtt
+           << std::endl;
+             LogCwndEvent("lia_increase",
+               sFlowIdx,
+               sFlow,
+               oldCwnd,
+               newCwnd,
+               totalCwnd,
+               BytesInFlight(sFlowIdx),
+               alpha);
+
 #ifdef PLOT
-        sFlow->ssthreshtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->ssthresh));
-        sFlow->CWNDtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->cwnd));
-        totalCWNDtrack.push_back(make_pair(Simulator::Now().GetSeconds(), totalCwnd));
+  sFlow->ssthreshtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->ssthresh));
+  sFlow->CWNDtrack.push_back(make_pair(Simulator::Now().GetSeconds(), sFlow->cwnd));
+  totalCWNDtrack.push_back(make_pair(Simulator::Now().GetSeconds(), totalCwnd));
 #endif
-        NS_LOG_ERROR ("Subflow "<<(int)sFlowIdx<<" Congestion Control (Linked_Increases): alpha "<<alpha<<" increment is "<<adder<<" ssthresh "<< ssthresh << " cwnd "<<cwnd );
-        break;
+
+  NS_LOG_ERROR ("Subflow "<<(int)sFlowIdx<<" Congestion Control (Linked_Increases): alpha "<<alpha<<" increment is "<<adder);
+
+  break;
+}
       case Uncoupled_TCPs:
         adder = static_cast<double>(sFlow->MSS * sFlow->MSS) / cwnd;
         adder = std::max(1.0, adder);

@@ -1,0 +1,3 @@
+algorithm,equalPaths,path,dataRate,delay,errorRate,rxBytes,throughputMbps,sharePercent,totalPathRxBytes,totalPathThroughputMbps,appRxBytes,appGoodputMbps,jainIndex
+LIA_MPTCP,1,path1,2Mbps,10ms,0.002,7169524,1.91187,100,7169524,1.91187,6460000,1.72267,0.5
+LIA_MPTCP,1,path2,2Mbps,10ms,0.002,0,0,0,7169524,1.91187,6460000,1.72267,0.5

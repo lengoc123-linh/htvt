@@ -53,7 +53,7 @@ typedef enum
 typedef enum
 {
   Default,
-  FullMesh,
+  FullMesh, 
   NdiffPorts
 } PathManager_t;
 
